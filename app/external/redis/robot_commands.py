@@ -14,6 +14,10 @@ from app.common.schemas.robot_action import RobotCommandRecord, RobotPositionRec
 from app.external.redis.redis import RedisClient
 
 
+class TaskReservationConflict(Exception):
+    """A cleaning task could not reserve the robot against its planning snapshot."""
+
+
 @dataclass(frozen=True)
 class RobotPeerState:
     """Peer records and the exact Redis values used to make an occupancy decision."""
@@ -45,8 +49,8 @@ end
 _UPDATE_MOVEMENT_RESERVATION = """
 local function update_movement_reservation(key, operation, command)
     if operation == 'save' then
-        -- A command deadline is not evidence that movement has ended.
-        redis.call('SET', key, command)
+        -- Bound uncertain movement occupancy to 15 minutes from its latest save.
+        redis.call('SET', key, command, 'EX', 900)
     elseif operation == 'clear' then
         redis.call('DEL', key)
     end
@@ -234,21 +238,52 @@ class RobotCommandStore:
         self, command: RobotCommandRecord, position: RobotPositionRecord | None,
         task: CleaningTaskRecord, moves: list[CleaningMove],
     ) -> bool:
-        """Save the route and first command together if the robot is still free."""
+        """Reserve atomically, raising TaskReservationConflict with the failed check."""
         return await self._reserve(command, position, task=task, moves=moves)
+
+    @staticmethod
+    def _check_no_active_command(exists: bool) -> str | None:
+        return "Robot has an active command" if exists else None
+
+    @staticmethod
+    def _check_no_active_task(exists: bool) -> str | None:
+        return "Robot has an active cleaning task" if exists else None
+
+    @staticmethod
+    def _check_no_unconfirmed_movement(exists: bool) -> str | None:
+        return "Robot has unconfirmed movement" if exists else None
+
+    @staticmethod
+    def _check_position_matches(saved: str, expected: str) -> str | None:
+        return "Robot position changed during route planning" if saved != expected else None
+
+    @staticmethod
+    def _check_task_not_exists(exists: bool) -> str | None:
+        return "Cleaning task already exists" if exists else None
+
+    @staticmethod
+    def _check_route_not_exists(exists: bool) -> str | None:
+        return "Cleaning route already exists" if exists else None
+
+    @staticmethod
+    def _check_route_has_moves(moves: list[CleaningMove]) -> str | None:
+        return "Cleaning route has no moves" if not moves else None
 
     async def _reserve(
         self, command: RobotCommandRecord, position: RobotPositionRecord | None, *,
         task: CleaningTaskRecord | None = None, moves: list[CleaningMove] | None = None,
     ) -> bool:
         reserve_script = """
-        if redis.call('EXISTS', KEYS[1], KEYS[4], KEYS[5]) ~= 0 then return 0 end
+        if redis.call('EXISTS', KEYS[1]) ~= 0 then return 'Robot has an active command' end
+        if redis.call('EXISTS', KEYS[4]) ~= 0 then return 'Robot has an active cleaning task' end
+        if redis.call('EXISTS', KEYS[5]) ~= 0 then return 'Robot has unconfirmed movement' end
         local position = redis.call('GET', KEYS[3]) or ''
-        if position ~= ARGV[3] then return 0 end
+        if position ~= ARGV[3] then return 'Robot position changed during route planning' end
         if #KEYS == 7 then
-            if redis.call('EXISTS', KEYS[6], KEYS[7]) ~= 0 then return 0 end
+            if redis.call('EXISTS', KEYS[6]) ~= 0 then return 'Cleaning task already exists' end
+            if redis.call('EXISTS', KEYS[7]) ~= 0 then return 'Cleaning route already exists' end
             local moves = cjson.decode(ARGV[7])
-            if #moves == 0 then return 0 end
+            if #moves == 0 then return 'Cleaning route has no moves' end
             -- Keep each HSET call within Lua's argument limit while storing the whole route atomically.
             for first = 1, #moves, 500 do
                 local entries = {}
@@ -278,11 +313,51 @@ class RobotCommandStore:
             task_id = command["task_id"]
             keys.extend([self.task_key(task_id), self.task_moves_key(task_id)])
             task_values.extend([task_id, self.encode(task), self.encode([self.encode(move) for move in moves])])
-        return bool(await self.redis_client.eval(
+        # Read all guard values together, including existence of a route hash.
+        snapshot = await self.redis_client.eval(
+            """
+            local state = {
+                redis.call('EXISTS', KEYS[1]),
+                redis.call('EXISTS', KEYS[4]),
+                redis.call('EXISTS', KEYS[5]),
+                redis.call('GET', KEYS[3]) or ''
+            }
+            if #KEYS == 7 then
+                state[5] = redis.call('EXISTS', KEYS[6])
+                state[6] = redis.call('EXISTS', KEYS[7])
+            end
+            return state
+            """, len(keys), *keys,
+        )
+        state = cast(list[str | int], snapshot)
+        expected_position = self.encode(position) if position is not None else ""
+        conflict = (
+            self._check_no_active_command(bool(state[0]))
+            or self._check_no_active_task(bool(state[1]))
+            or self._check_no_unconfirmed_movement(bool(state[2]))
+            or self._check_position_matches(cast(str, state[3]), expected_position)
+        )
+        if conflict is None and task is not None and moves is not None:
+            conflict = (
+                self._check_task_not_exists(bool(state[4]))
+                or self._check_route_not_exists(bool(state[5]))
+                or self._check_route_has_moves(moves)
+            )
+        if conflict is not None:
+            if task is not None:
+                raise TaskReservationConflict(conflict)
+            return False
+        # Recheck atomically before writing: state may have changed after the Python checks.
+        result = await self.redis_client.eval(
             reserve_script, len(keys), *keys,
             command["command_id"], self.encode(command),
             self.encode(position) if position is not None else "", self.ttl, *task_values,
-        ))
+        )
+        if result == 1:
+            return True
+        if task is not None:
+            raise TaskReservationConflict(str(result))
+        return False
 
     async def transition(
         self, current_command: RobotCommandRecord, updated_command: RobotCommandRecord, *,

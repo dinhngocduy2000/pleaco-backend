@@ -33,7 +33,7 @@ from app.core.rbac.role_validation import require_permission
 from app.external.mqtt.robot_action import RobotActionMqttGateway
 from app.external.queues.topics.robot_action import RobotActionTopic
 from app.external.realtime.robot_action import RobotActionRealtimePublisher
-from app.external.redis.robot_commands import RobotCommandStore
+from app.external.redis.robot_commands import RobotCommandStore, TaskReservationConflict
 from app.repository.cleaning_path import CleaningPathRepository
 from app.repository.registry import DbAccessContext, Registry
 from app.services.cleaning_path import layout_signature
@@ -155,9 +155,11 @@ class RobotActionService:
             origin_verified=start_position is not None and start_position.get("verified") is True,
         )
         # Reserve only while the planning snapshot still matches and the robot has no pending movement.
-        if not await self.robot_command_store.reserve_task(command, start_position, task, moves):
-            logger.warning(msg=f"Cleaning task reservation failed for robot {robot_id}", context=ctx)
-            raise BadRequestException(message="Robot is busy, its position changed, or its movement is unconfirmed", status_code=409)
+        try:
+            await self.robot_command_store.reserve_task(command, start_position, task, moves)
+        except TaskReservationConflict as exc:
+            logger.warning(msg=f"Cleaning task reservation failed for robot {robot_id}: {exc}", context=ctx)
+            raise BadRequestException(message=str(exc), status_code=409) from exc
         self._log_cleaning_task(task)
         try:
             await self.robot_action_topic.publish_command(to_robot_command(command))
