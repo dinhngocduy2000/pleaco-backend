@@ -9,7 +9,7 @@ import pytest_asyncio
 from redis.asyncio import ConnectionPool
 
 from app.external.redis.redis import RedisClient
-from app.external.redis.robot_commands import RobotCommandStore
+from app.external.redis.robot_commands import RobotCommandStore, TaskReservationConflict
 
 pytestmark = [pytest.mark.integration, pytest.mark.skipif(
     os.environ.get("PLEACO_ROBOT_ACTION_INTEGRATION") != "1",
@@ -141,7 +141,7 @@ async def test_evicted_active_command_fails_retained_task(store):
             await store.redis_client.delete(key)
 
 
-async def test_timeout_keeps_occupancy_until_matching_position_is_confirmed(store):
+async def test_timeout_keeps_occupancy_with_ttl_until_matching_position_is_confirmed(store):
     task, command, moves = build_task_records()
     robot_id = command["robot_id"]
     command["origin_verified"] = True
@@ -158,7 +158,9 @@ async def test_timeout_keeps_occupancy_until_matching_position_is_confirmed(stor
     try:
         assert await store.reserve_task(command, None, task, moves)
         assert await store.transition_task(command, awaiting, task, awaiting_task)
+        assert 899 <= await store.redis_client.eval("return redis.call('TTL', KEYS[1])", 1, movement_key) <= 900
         assert await store.transition_task(awaiting, timed_out, awaiting_task, timed_out_task, terminal=True)
+        assert 899 <= await store.redis_client.eval("return redis.call('TTL', KEYS[1])", 1, movement_key) <= 900
         peer = await store.peer_state(robot_id)
         assert peer.command is None
         assert peer.unconfirmed_movement == awaiting
@@ -181,6 +183,29 @@ async def test_timeout_keeps_occupancy_until_matching_position_is_confirmed(stor
             store.task_key(task["task_id"]), store.task_moves_key(task["task_id"]),
             store.position_key(robot_id), movement_key,
         ):
+            await store.redis_client.delete(key)
+
+
+@pytest.mark.parametrize("status", ["TIMED_OUT", "CANCELLED"])
+async def test_manual_movement_reservation_expires_after_interruption(store, status):
+    _, command, _ = build_task_records()
+    command.pop("task_id")
+    robot_id = command["robot_id"]
+    movement_key = store.movement_reservation_key(robot_id)
+    awaiting = {**command, "status": "AWAITING_ACK"}
+    try:
+        assert await store.reserve(command, None)
+        assert await store.transition(command, awaiting)
+        assert 899 <= await store.redis_client.eval("return redis.call('TTL', KEYS[1])", 1, movement_key) <= 900
+        assert await store.transition(awaiting, {**awaiting, "status": status}, terminal=True)
+        assert 899 <= await store.redis_client.eval("return redis.call('TTL', KEYS[1])", 1, movement_key) <= 900
+        assert not await store.reserve(command, None)
+        # Advance this key's expiration without waiting fifteen minutes.
+        await store.redis_client.eval("return redis.call('EXPIREAT', KEYS[1], 1)", 1, movement_key)
+        assert await store.unconfirmed_movement(robot_id) is None
+        assert await store.reserve(command, None)
+    finally:
+        for key in (store.active_key(robot_id), store.command_key(robot_id, command["command_id"]), movement_key):
             await store.redis_client.delete(key)
 
 
@@ -251,3 +276,68 @@ async def test_expired_task_cannot_write_confirmed_position(store):
             store.task_key(task["task_id"]), store.task_moves_key(task["task_id"]),
         ):
             await store.redis_client.delete(key)
+
+
+@pytest.mark.parametrize("key_method,message", [
+    ("active_key", "Robot has an active command"),
+    ("active_task_key", "Robot has an active cleaning task"),
+    ("movement_reservation_key", "Robot has unconfirmed movement"),
+    ("position_key", "Robot position changed during route planning"),
+    ("task_key", "Cleaning task already exists"),
+    ("task_moves_key", "Cleaning route already exists"),
+    (None, "Cleaning route has no moves"),
+])
+async def test_reservation_reports_each_conflict_without_writes(store, key_method, message):
+    task, command, moves = build_task_records()
+    key = None
+    if key_method is not None:
+        identifier = task["task_id"] if key_method.startswith("task_") else command["robot_id"]
+        key = getattr(store, key_method)(identifier)
+        await store.redis_client.set(key, "existing", expire=60)
+    else:
+        moves = []
+    keys = [
+        store.active_key(command["robot_id"]),
+        store.command_key(command["robot_id"], command["command_id"]),
+        store.position_key(command["robot_id"]),
+        store.active_task_key(command["robot_id"]),
+        store.movement_reservation_key(command["robot_id"]),
+        store.task_key(task["task_id"]), store.task_moves_key(task["task_id"]),
+    ]
+    try:
+        before = [await store.redis_client.get(item) for item in keys]
+        with pytest.raises(TaskReservationConflict, match=message):
+            await store.reserve_task(command, None, task, moves)
+        assert [await store.redis_client.get(item) for item in keys] == before
+        # Manual reservations keep their boolean API on conflicts.
+        if key_method in {"active_key", "active_task_key", "movement_reservation_key", "position_key"}:
+            assert await store.reserve(command, None) is False
+    finally:
+        if key is not None:
+            await store.redis_client.eval("return redis.call('DEL', KEYS[1])", 1, key)
+
+
+async def test_reservation_rechecks_conflicts_after_python_validation(store, monkeypatch):
+    task, command, moves = build_task_records()
+    active_key = store.active_key(command["robot_id"])
+    original_eval = store.redis_client.eval
+    calls = 0
+
+    async def reserve_with_competing_command(script, numkeys, *args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await store.redis_client.set(active_key, "competing-command", expire=60)
+        return await original_eval(script, numkeys, *args)
+
+    monkeypatch.setattr(store.redis_client, "eval", reserve_with_competing_command)
+    try:
+        with pytest.raises(TaskReservationConflict, match="Robot has an active command"):
+            await store.reserve_task(command, None, task, moves)
+        assert calls == 2
+        assert await store.redis_client.get(active_key) == "competing-command"
+        assert await store.get_task(task["task_id"]) is None
+        assert await store.get(command["robot_id"], command["command_id"]) is None
+        assert await store.get_task_move(task["task_id"], 0) is None
+    finally:
+        await store.redis_client.delete(active_key)
